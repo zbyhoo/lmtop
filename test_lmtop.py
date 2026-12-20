@@ -1,6 +1,8 @@
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import lmtop
@@ -163,6 +165,85 @@ def preview():
     poll.estimates.values = {("test", 1048576, 2): 39_000_000_000, ("test", 4096, 2): 19_000_000_000}
     app.draw()
     return app
+
+
+class LoadingTest(unittest.TestCase):
+    def setUp(self):
+        self.app = preview()
+        self.app.focus = "disk"
+        self.key = "meta/muse-glimmer-1.5"
+        self.active = dict(model("muse", "idle"), modelKey=self.key, ttlMs=300000, parallel=4)
+        self.app.poll.loaded = [self.active]
+        self.app.poll.disk = [dict(self.active, maxContextLength=1048576)]
+        self.app.saved = {self.key: {"context": "32768", "gpu": "max"}}
+
+    def test_halve_live_context_from_either_panel(self):
+        for panel in ("loaded", "disk"):
+            self.app.focus = panel
+            self.app.sel[panel] = 0
+            self.app.key_main(10)
+            self.app.key_form(ord("/"))
+            self.app.draw()
+            self.assertIn("1 048 576 → 524 288", "\n".join(self.app.scr.lines))
+            args = ["load", self.key, "-c", "524288", "--gpu", "max", "--parallel", "4"]
+            self.assertEqual(self.app.form_args(True), (args + ["--estimate-only"], None))
+            self.assertEqual(self.app.form_args(), (args + ["--ttl", "300", "--identifier", "muse", "-y"], None))
+            self.app.key_form(10)
+            self.assertIsNotNone(self.app.confirm)
+            self.assertIsNone(self.app.job)
+            self.app.confirm = None
+            self.app.key_form(27)
+            self.assertEqual(self.app.saved[self.key]["context"], "32768")
+
+    def test_exact_half_and_new_instance(self):
+        self.active["contextLength"] = 100001
+        self.app.key_main(10)
+        self.app.key_form(ord("/"))
+        self.assertEqual(self.app.form["values"]["context"], "50000")
+        self.app.key_form(ord("*"))
+        self.assertEqual(self.app.form["values"]["context"], "100000")
+        self.app.key_form(21)
+        self.assertEqual(self.app.form["values"]["context"], "")
+        self.app.key_form(27)
+        self.app.key_main(ord("n"))
+        self.assertIsNone(self.app.form["replace"])
+        self.assertEqual(self.app.form["values"]["identifier"], "")
+
+    @patch("lmtop.lms")
+    @patch("lmtop.lms_json")
+    def test_preflight_guards(self, ps, cli):
+        job = lmtop.Job("reload", ["load", self.key, "--identifier", "muse"], "done", Mock(), self.active)
+        for loaded in (None, [], [dict(self.active, status="generating")], [dict(self.active, queued=1)],
+                       [dict(self.active, contextLength=32768)], [dict(self.active, engineConfigFileEnabled=True)]):
+            ps.return_value = loaded
+            self.assertTrue(job.prepare_reload())
+        cli.assert_not_called()
+        ps.return_value = [self.active]
+        cli.return_value = (1, "busy")
+        with patch("lmtop.subprocess.Popen") as load:
+            job.run()
+            self.assertFalse(job.ok)
+            load.assert_not_called()
+
+    def test_confirmed_reload_with_fake_cli(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            cli, params, calls = root / "lms", root / "params.json", root / "calls"
+            cli.write_text("#!/bin/sh\n" + f'echo "$@" >> "{calls}"\n' +
+                           "if [ \"$1\" = ps ]; then echo '" + json.dumps([self.active]) + "'; fi\n")
+            cli.chmod(0o700)
+            with patch("lmtop.LMS", str(cli)), patch("lmtop.PARAMS_FILE", str(params)):
+                self.app.key_main(10)
+                self.app.key_form(ord("/"))
+                self.app.key_form(10)
+                self.assertFalse(calls.exists())
+                self.app.confirm[1]()
+                self.app.job.join(5)
+                self.assertTrue(self.app.job.ok)
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "ps --json", "unload -- muse",
+                    f"load {self.key} -c 524288 --gpu max --parallel 4 --ttl 300 --identifier muse -y"])
+                self.assertEqual(json.loads(params.read_text())[self.key]["context"], "524288")
 
 
 class LayoutTest(unittest.TestCase):

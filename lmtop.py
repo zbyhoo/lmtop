@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import textwrap
 import time
 from collections import deque
 from functools import lru_cache
@@ -376,27 +377,56 @@ class Poller(threading.Thread):
 class Job(threading.Thread):
     """Jedna operacja lms w tle; z wyjścia wyłuskuje procent postępu."""
 
-    def __init__(self, label, args, done, on_finish):
+    def __init__(self, label, args, done, on_finish, replace=None, on_success=None):
         super().__init__(daemon=True)
         self.label, self.args, self.done, self.on_finish = label, args, done, on_finish
+        self.replace, self.on_success = replace, on_success
         self.percent, self.running, self.ok, self.msg = None, True, None, ""
 
+    def prepare_reload(self):
+        # Sprawdź ponownie stan po zatwierdzeniu formularza, tuż przed zwolnieniem.
+        ident = self.replace["identifier"]
+        loaded = lms_json("ps")
+        if loaded is None:
+            return "Nie udało się potwierdzić stanu modelu"
+        current = next((m for m in loaded if m.get("identifier") == ident), None)
+        if not current or estimate_key(current) != estimate_key(self.replace):
+            return "Instancja się zmieniła. Otwórz ponownie parametry."
+        if current.get("status") != "idle" or current.get("queued"):
+            return "Model jest zajęty. Spróbuj po zakończeniu generacji."
+        if current.get("engineConfigFileEnabled"):
+            return "Model korzysta z zewnętrznej konfiguracji silnika. Zachowano instancję."
+        if "--identifier" in self.args:
+            new_id = self.args[self.args.index("--identifier") + 1]
+            if new_id != ident and any(m.get("identifier") == new_id for m in loaded):
+                return "Identyfikator jest już zajęty"
+        rc, out = lms("unload", "--", ident, timeout=60)
+        if rc:
+            return "Nie udało się zwolnić modelu: " + out.strip()
+        return None
+
     def run(self):
+        if self.replace:
+            error = self.prepare_reload()
+            if error:
+                self.ok, self.msg, self.running = False, error, False
+                self.on_finish()
+                return
         text = ""
         try:
-            p = subprocess.Popen([LMS, *self.args], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            buf = b""
-            while True:
-                chunk = os.read(p.stdout.fileno(), 4096)
-                if not chunk:
-                    break
-                buf = (buf + chunk)[-8192:]
-                text = ANSI.sub("", buf.decode("utf-8", "replace"))
-                found = re.findall(r"(\d+)%", text)
-                if found:
-                    self.percent = int(found[-1])
-            rc = p.wait()
+            with subprocess.Popen([LMS, *self.args], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+                buf = b""
+                while True:
+                    chunk = os.read(p.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    buf = (buf + chunk)[-8192:]
+                    text = ANSI.sub("", buf.decode("utf-8", "replace"))
+                    found = re.findall(r"(\d+)%", text)
+                    if found:
+                        self.percent = int(found[-1])
+                rc = p.wait()
         except OSError as e:
             rc, text = 1, str(e)
         lines = [l.strip() for l in re.split(r"[\r\n]+", text)
@@ -405,8 +435,11 @@ class Job(threading.Thread):
         if self.ok:
             took = re.search(r"in ([\d.]+)s", text)
             self.msg = self.done + (" (%s s)" % took.group(1) if took else "")
+            if self.on_success:
+                self.on_success()
         else:
-            self.msg = "Błąd: " + (" ".join(lines[-3:]) or "kod %d" % rc)
+            prefix = "Zwolniono model, ładowanie nie powiodło się: " if self.replace else "Błąd: "
+            self.msg = prefix + (" ".join(lines[-3:]) or "kod %d" % rc)
         self.running = False
         self.on_finish()
 
@@ -990,8 +1023,7 @@ class App:
             self.put(y, 2, fit(self.flash[0], w - 4), self.flash[1] | curses.A_BOLD)
         else:
             keys = [("↑↓", "wybór"), ("Tab", "panel")]
-            if self.focus == "disk":
-                keys.append(("Enter", "załaduj"))
+            keys.append(("Enter", "ustaw"))
             keys.extend([("u", "zwolnij"), ("s", "serwer")])
             if w >= 94:
                 keys.append(("r", "odśwież"))
@@ -1006,7 +1038,8 @@ class App:
 
     def draw_help(self, h, w):
         rows = [("↑ ↓  /  j k", "Wybierz model"), ("Tab", "Przełącz listę i przypnij podgląd"),
-                ("Enter", "Ustaw parametry ładowania modelu z dysku"),
+                ("Enter", "Ustaw parametry i załaduj lub przeładuj model"),
+                ("n", "Załaduj dodatkową instancję z dysku"),
                 ("u  /  U", "Zwolnij wybrany model / wszystkie modele"),
                 ("s", "Uruchom lub zatrzymaj serwer API"), ("r", "Odśwież dane"),
                 ("?", "Pokaż pomoc"), ("q", "Zakończ lmtop")]
@@ -1027,14 +1060,34 @@ class App:
     def draw_form(self, h, w):
         f = self.form
         m = f["model"]
-        bw, bh = min(76, w - 4), min(17, h)
+        bw, bh = min(88, w - 4), min(18, h)
         y, x = max(0, (h - bh) // 2), (w - bw) // 2
         for i in range(bh):
             self.put(y + i, x, " " * bw)
-        self.box(y, x, bh, bw, "Załaduj: %s" % m.get("modelKey"), True)
-        meta = "%s  ·  %s  ·  maks. kontekst %s" % (gb(m.get("sizeBytes")), m.get("format") or "?",
-                                                    num(m.get("maxContextLength")))
+        current = f["replace"]
+        action = "Przeładuj" if current else "Załaduj"
+        self.box(y, x, bh, bw, "%s  ·  %s" % (action, m["modelKey"]), True)
+        meta = "%s  ·  %s  ·  maks. %s tok." % (gb(m.get("sizeBytes")), m.get("format") or "?",
+                                               num(m.get("maxContextLength")))
+        if current:
+            meta += "  ·  teraz %s tok." % num(current.get("contextLength"))
         self.put(y + 1, x + 3, fit(meta, bw - 6), self.LABEL)
+        context = f["values"]["context"]
+        if context.isdigit():
+            target = int(context)
+            base = f["initial_context"]
+            summary = "Wybrano %s tok." % num(target)
+            if base and base != target:
+                summary = "%s → %s tok.   (%.1f%%)" % (num(base), num(target), target / base * 100)
+            self.put(y + 2, x + 3, fit(summary, bw - 6), self.GREEN | curses.A_BOLD)
+        key, _, hint = FIELDS[f["idx"]]
+        if key == "context":
+            hint = "/ połowa   * podwój   ←→ rozmiar   Ctrl+U wyczyść"
+        elif key != "identifier":
+            hint = "←→ wybierz  ·  %s  ·  Ctrl+U wyczyść" % hint
+        else:
+            hint = "Bez spacji  ·  Ctrl+U wyczyść"
+        self.put(y + 8, x + 3, fit(hint, bw - 6), self.CYAN)
         for i, (key, label, hint) in enumerate(FIELDS):
             active = i == f["idx"]
             val = f["values"][key]
@@ -1048,21 +1101,26 @@ class App:
         args, err = self.form_args()
         if err:
             self.put(y + 9, x + 3, fit(err, bw - 6), self.RED | curses.A_BOLD)
+            last = 9
         else:
-            self.put(y + 9, x + 3, fit("$ lms " + " ".join(args), bw - 6), self.MAGENTA)
-        for i, line in enumerate(f["estimate"][:4]):
-            self.put(y + bh - 6 + i, x + 3, fit(line, bw - 6), self.CYAN)
-        self.put(y + bh - 2, x + 3, fit("Enter załaduj   Ctrl+E szacunek   ←→ kontekst   ↑↓ pole   Esc anuluj", bw - 6),
+            command = textwrap.wrap("$ lms " + " ".join(args), bw - 6, break_on_hyphens=False)
+            for i, line in enumerate(command[:3]):
+                self.put(y + 9 + i, x + 3, line, self.MAGENTA)
+            last = 8 + min(3, len(command))
+        for i, line in enumerate(f["estimate"][:bh - last - 3]):
+            self.put(y + last + 1 + i, x + 3, fit(line, bw - 6), self.CYAN)
+        self.put(y + bh - 2, x + 3, fit("Enter %s   Ctrl+E szacunek   ↑↓ pole   Esc anuluj" % action.lower(), bw - 6),
                  self.LABEL)
 
     # --- akcje ---
 
-    def start(self, label, args, done):
+    def start(self, label, args, done, replace=None, on_success=None):
         if self.job and self.job.running:
             self.say("Poczekaj, trwa: " + self.job.label, self.YELLOW)
-            return
-        self.job = Job(label, args, done, self.poll.refresh)
+            return False
+        self.job = Job(label, args, done, self.poll.refresh, replace, on_success)
         self.job.start()
+        return True
 
     def form_args(self, estimate=False):
         f = self.form
@@ -1099,16 +1157,48 @@ class App:
             args += ["--identifier", v["identifier"]]
         return args + ["-y"], None
 
-    def open_form(self):
-        if not self.poll.disk:
-            return
-        m = self.poll.disk[self.sel["disk"]]
-        saved = self.saved.get(m.get("modelKey"))
+    def open_form(self, current=None, new_instance=False):
+        disk = self.poll.disk
+        if current:
+            key = current["modelKey"]
+            m = next((item for item in disk if item["modelKey"] == key), current)
+        else:
+            if self.sel["disk"] >= len(disk):
+                return
+            m = disk[self.sel["disk"]]
+            key = m["modelKey"]
+        saved = self.saved.get(key, {})
+        values = {k: str(saved.get(k, "")) for k, _, _ in FIELDS}
         if not saved:
-            # bez -c lms potrafi załadować model z maksymalnym kontekstem (dziesiątki GB na cache)
-            saved = {"context": min(m.get("maxContextLength") or 32768, 32768)}
-        self.form = {"model": m, "idx": 0, "estimate": [],
-                     "values": {k: str(saved.get(k, "")) for k, _, _ in FIELDS}}
+            values["context"] = str(min(m.get("maxContextLength") or 32768, 32768))
+        if current:
+            values.update(context=str(current.get("contextLength") or ""),
+                          parallel=str(current.get("parallel") or ""),
+                          ttl=str(max(1, current["ttlMs"] // 1000)) if current.get("ttlMs") else "",
+                          identifier=current["identifier"])
+        elif new_instance:
+            values["identifier"] = ""
+        initial = int(values["context"]) if values["context"].isdigit() else None
+        self.form = {"model": m, "idx": 0, "estimate": [], "replace": current, "values": values,
+                     "initial_context": initial}
+
+    def edit_selected(self):
+        loaded = self.poll.loaded
+        if self.focus == "loaded":
+            if self.sel["loaded"] < len(loaded):
+                self.open_form(loaded[self.sel["loaded"]])
+            return
+        disk = self.poll.disk
+        if self.sel["disk"] >= len(disk):
+            return
+        key = disk[self.sel["disk"]]["modelKey"]
+        matches = [m for m in loaded if m["modelKey"] == key]
+        if len(matches) > 1:
+            self.focus = "loaded"
+            self.sel["loaded"] = loaded.index(matches[0])
+            self.say("Wybierz instancję i naciśnij Enter", self.CYAN)
+        else:
+            self.open_form(matches[0] if matches else None)
 
     def estimate(self):
         f = self.form
@@ -1133,15 +1223,28 @@ class App:
         if err:
             return
         key = f["model"]["modelKey"]
-        self.saved[key] = {k: v.strip() for k, v in f["values"].items() if v.strip()}
+        current = f["replace"]
+        values = {k: v.strip() for k, v in f["values"].items() if v.strip()}
+
+        def launch():
+            action, done = ("Przeładowanie ", "Przeładowano ") if current else ("Ładowanie ", "Załadowano ")
+            if self.start(action + key, args, done + key, current, lambda: self.save_params(key, values)):
+                self.form = None
+
+        if current:
+            ident = fit(current["identifier"], 36).rstrip()
+            self.confirm = ("Zwolnić i przeładować %s?" % ident, launch)
+        else:
+            launch()
+
+    def save_params(self, key, values):
+        self.saved[key] = values
         try:
             os.makedirs(os.path.dirname(PARAMS_FILE), exist_ok=True)
             with open(PARAMS_FILE, "w") as fh:
                 json.dump(self.saved, fh, indent=2)
         except OSError:
             pass
-        self.form = None
-        self.start("Ładowanie " + key, args, "Załadowano " + key)
 
     def unload(self):
         if self.focus == "loaded":
@@ -1192,6 +1295,14 @@ class App:
             self.submit_form()
         elif c == 5:  # Ctrl+E
             self.estimate()
+        elif c == 21:  # Ctrl+U
+            f["values"][key] = ""
+        elif key == "context" and c in (ord("/"), ord("*")):
+            maximum = f["model"].get("maxContextLength")
+            value = int(old) if old.isdigit() else maximum
+            if value:
+                value = max(1, value // 2) if c == ord("/") else value * 2
+                f["values"][key] = str(min(value, maximum) if maximum else value)
         elif key == "context" and c in (curses.KEY_LEFT, curses.KEY_RIGHT):
             maximum = f["model"].get("maxContextLength") or 1048576
             options = sorted({min(maximum, 4096 * 2**i) for i in range(9)} | {maximum})
@@ -1201,6 +1312,13 @@ class App:
             else:
                 value = min((n for n in options if n > current), default=maximum)
             f["values"][key] = str(value)
+        elif c in (curses.KEY_LEFT, curses.KEY_RIGHT) and key in ("gpu", "parallel", "ttl"):
+            choices = {"gpu": ("auto", "off", "0.25", "0.5", "0.75", "max"),
+                       "parallel": ("", "1", "2", "4", "8", "16"),
+                       "ttl": ("", "60", "300", "600", "1800", "3600")}[key]
+            i = choices.index(old) if old in choices else 0
+            step = 1 if c == curses.KEY_RIGHT else -1
+            f["values"][key] = choices[(i + step) % len(choices)]
         elif c in (curses.KEY_BACKSPACE, 127, 8):
             f["values"][key] = f["values"][key][:-1]
         elif 32 <= c < 127 and len(f["values"][key]) < 60:
@@ -1223,8 +1341,9 @@ class App:
         elif c in (curses.KEY_DOWN, ord("j")):
             self.sel[self.focus] += 1
         elif c in (10, 13, curses.KEY_ENTER, ord("l")):
-            if self.focus == "disk":
-                self.open_form()
+            self.edit_selected()
+        elif c == ord("n") and self.focus == "disk":
+            self.open_form(new_instance=True)
         elif c == ord("u"):
             self.unload()
         elif c == ord("U"):
