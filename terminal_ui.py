@@ -9,9 +9,9 @@ from itertools import groupby
 from operator import itemgetter
 
 
-BACKGROUND = 0x0C111B
-SELECTION = 0x163951
-TEXT = 0xDCE5F0
+BACKGROUND = 0x000000
+SELECTION = 0x24352C
+TEXT = 0xCCCCCC
 
 
 def supports_rgb():
@@ -34,8 +34,15 @@ class RGBScreen:
 
     def __init__(self, window):
         self.window = window
+        self.terminal = False
         self.styles = [(TEXT, BACKGROUND)]
         self.previous = []
+        self.size = None
+
+    def palette(self, terminal):
+        self.terminal = terminal
+        self.styles = [(9, None)] if terminal else [(TEXT, BACKGROUND)]
+        self.escape.cache_clear()
         self.size = None
 
     def style(self, fg, bg=BACKGROUND):
@@ -44,9 +51,14 @@ class RGBScreen:
 
     @lru_cache(maxsize=256)
     def escape(self, style):
-        fg, bg = self.styles[style & ~curses.A_BOLD]
-        weight = 1 if style & curses.A_BOLD else 22
-        return "\x1b[%d;38;2;%s;48;2;%sm" % (weight, rgb(fg), rgb(bg))
+        flags = curses.A_BOLD | curses.A_DIM | curses.A_REVERSE
+        fg, bg = self.styles[style & ~flags]
+        ink = str(30 + fg) if self.terminal else "38;2;%s;48;2;%s" % (rgb(fg), rgb(bg))
+        codes = ["0", ink]
+        for flag, code in ((curses.A_BOLD, "1"), (curses.A_DIM, "2"), (curses.A_REVERSE, "7")):
+            if style & flag:
+                codes.append(code)
+        return "\x1b[" + ";".join(codes) + "m"
 
     def getmaxyx(self):
         return self.window.getmaxyx()

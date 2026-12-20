@@ -1,10 +1,12 @@
 import io
 import json
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import cpu_usage
 import lmtop
 
 
@@ -27,12 +29,12 @@ class EstimatesTest(unittest.TestCase):
         self.assertEqual(app.poll.mem, (2872893 * 16384, 64 * 2**30, 970212 * 16384))
         app.scr = Screen(36, 100)
         app.draw()
-        self.assertIn("43.8 / 64 GiB", app.scr.lines[1])
-        self.assertIn("14.8 GiB", app.scr.lines[6])
+        self.assertIn("43.8 / 64 GiB", "\n".join(app.scr.lines))
+        self.assertIn("14.8 GiB", "\n".join(app.scr.lines))
         self.assertNotIn("btop", "\n".join(app.scr.lines))
         app.key_main(ord("m"))
         app.draw()
-        self.assertIn("43.8 / 64 GiB", app.scr.lines[1])
+        self.assertIn("43.8 / 64 GiB", "\n".join(app.scr.lines))
 
     def test_macos_memory_without_anonymous_counter(self):
         out = ("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
@@ -43,17 +45,19 @@ class EstimatesTest(unittest.TestCase):
 
     @patch("lmtop.subprocess.check_output")
     def test_engine_rss_and_partition(self, ps):
-        ps.return_value = (b"   456 /usr/bin/llama-server\n"
-                           b"26214400 /Users/test/.lmstudio/extensions/backends/llama.cpp/llama-server\n")
+        ps.return_value = (b"  9 0:15.10 456 /usr/bin/llama-server\n"
+                           b"  42 1:28.01 26214400 /Users/test/.lmstudio/extensions/backends/llama.cpp/llama-server\n")
         loaded = [dict(model(), engine="llama.cpp")]
-        rss = lmtop.engine_rss(loaded)
+        processes = cpu_usage.engine_processes(loaded)
+        self.assertEqual(processes, {42: (88.01, 25 * 2**30)})
+        rss = lmtop.engine_rss(loaded, processes)
         self.assertEqual(rss, 25 * 2**30)
         used = 46 * 2**30
         parts = lmtop.memory_parts(used, (18 * 10**9, 45 * 10**9), rss, loaded)
         self.assertEqual(sum(parts), used)
         self.assertEqual(parts, (21 * 2**30, loaded[0]["sizeBytes"], rss - loaded[0]["sizeBytes"]))
-        self.assertIsNone(lmtop.engine_rss(loaded * 2))
-        self.assertIsNone(lmtop.engine_rss([model()]))
+        self.assertIsNone(lmtop.engine_rss(loaded * 2, processes))
+        self.assertIsNone(lmtop.engine_rss([model()], {}))
         self.assertIsNone(lmtop.memory_parts(used, None, 1, loaded))
 
     def test_no_negative_system_memory_or_partial_forecast(self):
@@ -87,6 +91,62 @@ class EstimatesTest(unittest.TestCase):
         self.assertEqual(estimates.keys, {("test", 2048, 2)})
 
 
+class GpuTest(unittest.TestCase):
+    @patch("lmtop.subprocess.check_output")
+    def test_device_utilization_including_zero(self, ioreg):
+        for value in (0, 98.5, 100):
+            ioreg.return_value = plistlib.dumps([{"PerformanceStatistics": {"Device Utilization %": value}}])
+            self.assertEqual(lmtop.gpu_usage(), value)
+
+    @patch("lmtop.subprocess.check_output")
+    def test_unavailable_or_ambiguous_gpu(self, ioreg):
+        device = {"PerformanceStatistics": {"Device Utilization %": 50}}
+        for data in ([], [{}], [device, device], [{"PerformanceStatistics": {"Device Utilization %": 101}}]):
+            ioreg.return_value = plistlib.dumps(data)
+            self.assertIsNone(lmtop.gpu_usage())
+        ioreg.return_value = b"invalid"
+        self.assertIsNone(lmtop.gpu_usage())
+        ioreg.side_effect = OSError
+        self.assertIsNone(lmtop.gpu_usage())
+
+
+class CpuTest(unittest.TestCase):
+    @patch("cpu_usage.cpu_ticks", side_effect=[(10, 0, 100, 0), (40, 10, 160, 0)])
+    @patch("cpu_usage.time.monotonic", side_effect=[10, 12])
+    def test_same_scale_and_share_of_busy_time(self, clock, ticks):
+        cpu = cpu_usage.CpuSampler()
+        cpu.cores = 10
+        initial = cpu.sample({7: (12, 4096)})
+        self.assertIsNone(initial.total)
+        self.assertIsNone(initial.engine)
+        usage = cpu.sample({7: (14, 4096)})
+        self.assertEqual(usage.total, 40)
+        self.assertEqual(usage.engine, 10)
+        self.assertEqual(usage.share, 25)
+
+    @patch("cpu_usage.cpu_ticks", return_value=None)
+    @patch("cpu_usage.time.monotonic", side_effect=range(5))
+    def test_grouped_processes_and_counter_resets(self, clock, ticks):
+        cpu = cpu_usage.CpuSampler()
+        cpu.cores = 8
+        cpu.sample({3: (10, 1), 4: (1, 1)})
+        usage = cpu.sample({4: (2, 1), 3: (11, 1)})
+        self.assertEqual(usage.pids, (3, 4))
+        self.assertEqual(usage.engine, 25)
+        self.assertIsNone(usage.share)
+        self.assertIsNone(cpu.sample({5: (42, 1)}).engine)
+        self.assertIsNone(cpu.sample({5: (1, 1)}).engine)
+        self.assertIsNone(cpu.sample({}).engine)
+
+    @patch("cpu_usage.subprocess.check_output")
+    def test_no_guessing_if_pid_ambiguous(self, ps):
+        ps.return_value = b"123 0:11.00 4096 /a/.lmstudio/extensions/backends/test/llama-server\n"
+        self.assertFalse(cpu_usage.engine_processes([dict(model(), engine="llama.cpp")] * 2))
+        self.assertFalse(cpu_usage.engine_processes([dict(model(), engine="mlx")]))
+        ps.side_effect = PermissionError()
+        self.assertFalse(cpu_usage.engine_processes([dict(model(), engine="llama.cpp")]))
+
+
 class ActivityTest(unittest.TestCase):
     def setUp(self):
         self.activity = lmtop.Activity()
@@ -94,13 +154,40 @@ class ActivityTest(unittest.TestCase):
     def event(self, kind, **kwargs):
         self.activity.read_line(json.dumps({"data": dict(type=kind, modelIdentifier="test", **kwargs)}))
 
+    def test_progress_is_only_assigned_to_a_single_loaded_model(self):
+        data = dict(type="server.log", content="Prompt processing progress: 36.2%")
+        self.activity.sync([model(), model("second")], [])
+        self.activity.record(data)
+        self.assertFalse(self.activity.progress)
+        self.activity.sync([model()], [])
+        self.activity.record(data)
+        self.assertEqual(self.activity.progress["test"][1], 36.2)
+        self.event("runtime.log", message="n_gen = 100, tg = 15.0 t/s")
+        self.assertFalse(self.activity.progress)
+        self.assertIn("100 tok.", self.activity.events[0][2])
+
+    def test_response_log_is_bounded_and_sanitized(self):
+        self.event("llm.prediction.input", input="prompt")
+        self.assertFalse(self.activity.responses)
+        for i in range(13):
+            self.event("llm.prediction.output", output="Odpowiedź %d\n\x1b[2J中文\x00" % i)
+        self.assertEqual(len(self.activity.responses), 12)
+        latest = self.activity.responses[0]
+        self.assertNotIn("\x1b", latest.text)
+        self.assertNotIn("\x00", latest.text)
+        self.assertNotIn("Odpowiedź", repr(latest))
+        self.assertEqual(latest.lines(2)[-2:], ["中", "文"])
+        self.assertIn("Odpowiedź 12", latest.lines(60))
+        self.event("llm.prediction.output", output="a" * 70000)
+        self.assertIn("pominięto", self.activity.responses[0].text)
+
     def test_live_and_final_statistics(self):
         active = model()
         self.activity.sync([active], [])
         self.activity.read_line(b"Streaming logs from LM Studio\n")
         self.event("runtime.log", message="slot print_timings_tg: id  0 | task 7 | "
                    "n_gen =    126, tg =  21.45 t/s, tg_3s =  22.30 t/s")
-        self.assertEqual(self.activity.current(active)[1:], (126, 22.3, True))
+        self.assertEqual(self.activity.current(active)[1:], (126, 22.3, True, 21.45))
         idle = model(status="idle")
         self.event("llm.prediction.output", output="private", stats=dict(
             promptTokensCount=4120, predictedTokensCount=148, tokensPerSecond=21.5,
@@ -149,9 +236,8 @@ def preview():
     app = lmtop.App.__new__(lmtop.App)
     app.scr = Screen()
     app.history = lmtop.History()
-    app.CYAN, app.GREEN, app.YELLOW, app.RED = 1, 2, 3, 4
-    app.MAGENTA, app.BLUE, app.LABEL, app.LINE, app.SELECT = 5, 6, 7, 8, 9
-    app.gradient = [1, 2, 3]
+    app.ACCENT, app.GREEN, app.YELLOW, app.RED = 1, 2, 3, 4
+    app.CONTEXT, app.SYSTEM, app.LABEL, app.LINE, app.SELECT = 5, 6, 7, 8, 9
     app.job = app.form = app.confirm = None
     app.flash = ("", 0, 0)
     app.focus = "loaded"
@@ -247,17 +333,95 @@ class LoadingTest(unittest.TestCase):
 
 
 class LayoutTest(unittest.TestCase):
-    def test_true_color_only_refreshes_changed_rows(self):
+    def test_live_cpu_and_generation(self):
+        app = preview()
+        app.scr = Screen(77, 204)
+        app.poll.cpu = cpu_usage.CpuUsage(40, 10, (37355,), 18)
+        app.poll.gpu = 99
+        app.poll.activity.record(dict(type="runtime.log", modelIdentifier="second",
+                                      message="n_gen = 126, tg = 21.45 t/s, tg_3s = 22.30 t/s"))
+        app.history = lmtop.History()
+        app.draw()
+        text = "\n".join(app.scr.lines)
+        for value in ("22.3 tok/s", "Średnia zadania", "126 tok.", "Cały Mac", "40.0%",
+                      "LM Studio LLM", "llama-server", "10.0%", "Udział w zajętym CPU", "25.0%", "PID 37355",
+                      "Średnia 99.0%", "Szczyt 99.0%"):
+            self.assertIn(value, text)
+        self.assertEqual(app.history.cpu[-1], (30, 10))
+        self.assertIn("↑ Pozostałe 30.0%   ↓ LLM", text)
+        self.assertEqual(app.history.states["second"][-1], "generating")
+        app.scr = Screen(16, 78)
+        app.draw()
+        self.assertIn("CPU  LLM 10.0%  Mac 40.0%  GPU 99%", app.scr.lines[0])
+        self.assertIn("t motyw", app.scr.lines[-2])
+        app.key_main(ord("?"))
+        app.draw()
+        self.assertIn("Przełącz motyw", "\n".join(app.scr.lines))
+
+    def test_cpu_and_gpu_share_time_axis_after_resize(self):
+        app = preview()
+        app.poll.cpu = cpu_usage.CpuUsage(25, 0, (42,), 8)
+        app.poll.gpu = 100
+        app.history = lmtop.History()
+        with patch("lmtop.time.monotonic", return_value=1):
+            app.draw()
+        app.poll.cpu = cpu_usage.CpuUsage(0, 0, (42,), 8)
+        app.poll.gpu = 0
+        with patch("lmtop.time.monotonic", return_value=4):
+            for w in (78, 99, 120, 204):
+                app.scr = Screen(77, w)
+                app.draw()
+                lines = app.scr.lines
+                top = next(i for i, line in enumerate(lines) if "³cpu" in line)
+                mid = lines[top].index("⁴gpu") - 3
+                left = lines[top].index("³cpu") - 3
+                self.assertEqual(mid - left, w - mid)
+                self.assertIn("0.0%", lines[top + 1][mid:])
+                self.assertEqual(lines[top + 7][mid - 4:mid - 2], "⡇ ")
+                self.assertEqual(lines[top + 7][w - 4:w - 2], "⡇ ")
+                self.assertEqual(lines[top + 14].count("%d s ·" % (2 * (w - mid - 4))), 2)
+        self.assertEqual(list(app.history.gpu), [100, None, None, 0])
+        self.assertIn("Średnia 50.0%", lines[top + 2])
+
+    def test_ram_graph_has_two_independent_columns_per_character(self):
+        app = preview()
+        app.dot_graph(1, 2, 2, 3, [1, None, None, 1, .5, .5], [app.GREEN], normalize=True)
+        self.assertEqual(app.scr.lines[1][2:5], "⡇⢸ ")
+        self.assertEqual(app.scr.lines[2][2:5], "⡇⢸⣿")
+
+    def test_cpu_mirrors_dots_and_rows_without_reversing_time(self):
+        app = preview()
+        app.scr.erase()
+        # 25% pełnej skali, po osiem pionowych punktów na każdą połowę.
+        app.history.cpu.extend([(25, 0), (0, 25), (3.125, 3.125), (6.25, 6.25)])
+        app.draw_cpu(0, 10, 11, 50, cpu_usage.CpuUsage(12.5, 6.25, (42,), 8))
+        self.assertEqual([row[56:58] for row in app.scr.lines[5:10]],
+                         ["⡇ ", "⡇⣠", "──", "⢸⠙", "⢸ "])
+        self.assertEqual(app.scr.colors[6][57], app.scr.colors[8][57])
+        self.assertIn("0–25%", app.scr.lines[10])
+
+    def test_cpu_gap_is_not_counted_as_unrelated_work(self):
+        history = lmtop.History()
+        with patch("lmtop.time.monotonic", side_effect=[1, 3, 4]):
+            history.sample(None, [model(status="idle")], lmtop.Activity(), None, cpu_usage.CpuUsage(35))
+            history.sample(None, [], lmtop.Activity(), None, cpu_usage.CpuUsage(35))
+            history.sample(None, [], lmtop.Activity(), None, cpu_usage.CpuUsage(35, 15))
+        self.assertEqual(list(history.cpu), [(None, None), (None, None), (35, None), (20, 15)])
+
+    def test_terminal_palette_only_refreshes_changed_rows(self):
         app = preview()
         window = Mock()
         window.getmaxyx.return_value = (36, 100)
         app.scr = window
         with patch("lmtop.supports_rgb", return_value=True), patch("sys.stdout", new_callable=io.StringIO) as stream:
-            app.theme()
+            app.theme("terminal")
             app.draw()
             output = stream.getvalue()
             self.assertIn("\033[", output)
-            self.assertIn("38;2;", output)
+            self.assertIn("\033[0;32m", output)
+            self.assertIn("\033[0;39;7m", output)
+            self.assertNotRegex(output, r"(?:38|48);[25];")
+            self.assertNotRegex(output, r"\x1b\[0;3[45][;m]")
             self.assertNotIn("┤", output)
             self.assertNotIn("├", output)
             app.scr.refresh()
@@ -265,6 +429,114 @@ class LayoutTest(unittest.TestCase):
             app.scr.addstr(0, 0, "\033[2J", 0)
             app.scr.refresh()
             self.assertNotIn("\033[2J", stream.getvalue())
+
+    @patch("lmtop.supports_rgb", return_value=True)
+    def test_theme_switch_repaints_all_rows(self, supports):
+        app = preview()
+        window = Mock()
+        window.getmaxyx.return_value = (77, 204)
+        app.scr = window
+        with patch.dict("os.environ", LMTOP_THEME=""):
+            app.theme()
+        screen = app.scr
+        for theme in ("btop", "terminal", "btop"):
+            with self.subTest(theme=theme), patch("sys.stdout", new_callable=io.StringIO) as stream:
+                self.assertEqual(app.theme_name, theme)
+                self.assertIs(app.scr, screen)
+                app.draw()
+                frame = stream.getvalue()
+                self.assertIn("\033[77;1H", frame)
+                self.assertIn("motyw [" + theme + "]", frame)
+                self.assertEqual("48;2;0;0;0" in frame, theme == "btop")
+                self.assertEqual("38;2;" in frame, theme == "btop")
+                app.key_main(ord("t"))
+
+    @patch("lmtop.supports_rgb", return_value=False)
+    @patch("lmtop.curses.has_colors", return_value=True)
+    @patch("lmtop.curses.use_default_colors", side_effect=lmtop.curses.error)
+    @patch("lmtop.curses.COLORS", 256, create=True)
+    @patch("lmtop.curses.color_pair", side_effect=lambda n: n)
+    @patch("lmtop.curses.init_pair")
+    def test_fallback_without_terminal_defaults(self, init, *_):
+        app = preview()
+        app.scr = Mock()
+        app.theme("terminal")
+        self.assertEqual(app.theme_name, "btop")
+        self.assertTrue(init.called)
+        self.assertEqual(init.call_args_list[-1].args[2], 16)
+
+    def test_fullscreen_with_one_response(self):
+        app = preview()
+        app.poll.loaded = [model(status="idle")]
+        app.poll.rss = 21 * 2**30
+        app.poll.disk = [dict(model(), modelKey=key) for key in ("test", "another", "embedding")]
+        app.poll.activity.record(dict(type="llm.prediction.output", modelIdentifier="test", output="Tekst odpowiedzi",
+                                      stats=dict(promptTokensCount=16031, predictedTokensCount=170,
+                                                 tokensPerSecond=16, timeToFirstTokenSec=48.21, totalTimeSec=58.7)))
+        app.scr = Screen(77, 204)
+        app.draw()
+        lines = app.scr.lines
+        self.assertIn("q wyjdź", lines[-2])
+        self.assertIn("t motyw", lines[-2])
+        answers = next(i for i, line in enumerate(lines) if "⁷odpowiedzi" in line)
+        ram = next(i for i, line in enumerate(lines) if "²ram" in line)
+        models = next(i for i, line in enumerate(lines) if "⁵załadowane" in line)
+        self.assertGreater(ram - answers, models - ram)
+        self.assertLessEqual(models - ram, 15)
+        self.assertIn("³cpu", lines[ram][68:136])
+        self.assertIn("⁴gpu", lines[ram][136:])
+        self.assertIn("Brak odczytu", lines[ram + 2][136:])
+        self.assertIn("Tekst odpowiedzi", "\n".join(lines[answers:ram]))
+        self.assertIn("¹ostatnia odpowiedź", lines[1])
+        self.assertIn("Aktywność", "\n".join(lines[:ram]))
+        for name in ("System i inne", "Model", "Kontekst + buf."):
+            self.assertTrue(any("─ " + name + " " in line[:68] for line in lines[ram:]))
+        self.assertTrue(any("Prognoza pamięci" in line[102:] for line in lines))
+        self.assertTrue(any("Po 1. tokenie  10.49 s" in line[:122] for line in lines))
+        self.assertTrue(all(line.strip() for line in lines[:-1]))
+
+    def test_response_reader_keeps_selection_scroll_and_exits(self):
+        app = preview()
+        def finish(text):
+            app.poll.activity.record(dict(type="llm.prediction.output", modelIdentifier="second",
+                                          output=text, stats=dict(tokensPerSecond=18.5)))
+        finish("Pierwsza")
+        finish("\n".join("Wiersz %d" % i for i in range(60)))
+        app.key_main(ord("o"))
+        app.draw()
+        self.assertIn("Wiersz 0", app.scr.lines[4])
+        app.key_main(lmtop.curses.KEY_NPAGE)
+        app.draw()
+        self.assertIn("Wiersz 10", app.scr.lines[4])
+        finish("Nowsza")
+        app.draw()
+        self.assertIn("Wiersz 10", app.scr.lines[4])
+        app.key_main(lmtop.curses.KEY_END)
+        app.draw()
+        self.assertIn("Wiersz 59", app.scr.lines[-3])
+        app.key_main(lmtop.curses.KEY_DOWN)
+        app.draw()
+        self.assertIn("Pierwsza", app.scr.lines[4])
+        self.assertIn("18.5 tok/s", app.scr.lines[1])
+        app.key_main(27)
+        self.assertFalse(app.reader)
+        self.assertIsNone(app.reading)
+        self.assertEqual(app.focus, "loaded")
+
+    def test_large_lists_and_empty_state_keep_footer_visible(self):
+        app = preview()
+        for count in (0, 100):
+            app.poll.loaded = [model(str(i)) for i in range(count)]
+            app.poll.disk = [dict(model(), modelKey="disk-%d" % i) for i in range(count)]
+            app.sel = dict(loaded=99, disk=99)
+            for h, w in ((77, 204), (45, 119), (36, 100), (16, 78)):
+                with self.subTest(count=count, h=h, w=w):
+                    app.scr = Screen(h, w)
+                    app.draw()
+                    lines = app.scr.lines
+                    self.assertIn("q wyjdź", lines[-2])
+                    self.assertIn("disk-99" if count else "Brak modeli na dysku", "\n".join(lines))
+                    self.assertTrue(all(len(line) == w for line in lines))
 
     def test_idle_forecast_and_session_totals(self):
         app = preview()
@@ -329,16 +601,18 @@ class LayoutTest(unittest.TestCase):
             app.draw()
             lines = app.scr.lines
             self.assertTrue(all(len(line) == w for line in lines))
-            self.assertTrue({app.BLUE, app.GREEN, app.MAGENTA, app.LINE} <= set(app.scr.colors[2][:w // 2]))
-            self.assertIn("~21.1 GiB", lines[3])
-            self.assertIn("~16.2 GiB", lines[4])
-            self.assertIn("~8.8 GiB", lines[5])
+            ram = next(i for i, line in enumerate(lines) if "²ram" in line)
+            self.assertTrue({app.SYSTEM, app.GREEN, app.CONTEXT, app.LINE} <= set(app.scr.colors[ram + 1][:w // 2]))
+            self.assertIn("~21.1 GiB", lines[ram + 2])
+            self.assertIn("~16.2 GiB", lines[ram + 3])
+            self.assertIn("~8.8 GiB", lines[ram + 4])
             self.assertIn("12.8 tok/s", lines[1])
             self.assertIn("38 353 → 34 tok.", lines[3])
             self.assertIn("0.68 s", lines[4])
             if h >= 36:
-                self.assertIn("⁵odpowiedzi", "\n".join(lines))
-                self.assertIn(app.MAGENTA, [row[w // 2 - 3] for row in app.scr.colors[6:16]])
+                self.assertIn("⁷odpowiedzi", "\n".join(lines))
+                self.assertIn("³cpu", lines[ram])
+                self.assertIn("⁴gpu", lines[ram])
             self.assertTrue(any("q wyjdź" in line and line.endswith("╯") for line in lines))
 
     @patch("lmtop.time.monotonic")
